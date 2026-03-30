@@ -73,10 +73,57 @@ def normalize_uploaded_df(df: pd.DataFrame) -> pd.DataFrame:
 def fetch_all(tickers: tuple) -> dict:
     results = {}
     for tk in tickers:
+        info = {}
+        hist = pd.DataFrame()
+        cal = None
+        news = []
+        price = None
+
         try:
             t = yf.Ticker(tk)
-            info = t.info or {}
-            hist = t.history(period="1y")
+
+            # fast_info is more reliable on cloud (avoids heavy scraping)
+            try:
+                fi = t.fast_info
+                price = getattr(fi, "last_price", None) or getattr(fi, "previous_close", None)
+            except Exception:
+                fi = None
+
+            # Full info — wrap separately so failure here doesn't kill everything
+            try:
+                info = t.info or {}
+            except Exception:
+                info = {}
+
+            # Price fallback from info dict
+            if not price:
+                price = (
+                    info.get("regularMarketPrice")
+                    or info.get("currentPrice")
+                    or info.get("previousClose")
+                )
+
+            # History — primary data source, most reliable
+            try:
+                hist = t.history(period="1y", timeout=15)
+            except Exception:
+                hist = pd.DataFrame()
+
+            # Final price fallback from history
+            if not price and not hist.empty:
+                price = float(hist["Close"].iloc[-1])
+
+            # Backfill sparse info fields from fast_info when possible
+            if fi is not None and not info:
+                try:
+                    info = {
+                        "regularMarketPrice": price,
+                        "fiftyTwoWeekHigh": getattr(fi, "year_high", None),
+                        "fiftyTwoWeekLow": getattr(fi, "year_low", None),
+                        "marketCap": getattr(fi, "market_cap", None),
+                    }
+                except Exception:
+                    pass
 
             try:
                 cal = t.calendar
@@ -88,12 +135,7 @@ def fetch_all(tickers: tuple) -> dict:
             except Exception:
                 news = []
 
-            price = (
-                info.get("regularMarketPrice")
-                or info.get("currentPrice")
-                or info.get("previousClose")
-            )
-            valid = bool(price) or not hist.empty
+            valid = (price is not None) or not hist.empty
 
             results[tk] = {
                 "info": info,
@@ -101,6 +143,7 @@ def fetch_all(tickers: tuple) -> dict:
                 "calendar": cal,
                 "news": news,
                 "valid": valid,
+                "price_override": price,  # carry resolved price forward
             }
         except Exception as e:
             results[tk] = {"valid": False, "error": str(e), "info": {}, "hist": pd.DataFrame(), "news": []}
@@ -302,7 +345,7 @@ for _, row in portfolio_df.iterrows():
     info = d.get("info", {})
     hist = d.get("hist", pd.DataFrame())
 
-    price = safe(info, "regularMarketPrice", "currentPrice", "previousClose")
+    price = d.get("price_override") or safe(info, "regularMarketPrice", "currentPrice", "previousClose")
     if price is None and not hist.empty:
         price = float(hist["Close"].iloc[-1])
 
@@ -317,7 +360,7 @@ for _, row in portfolio_df.iterrows():
         if w52_low is None:
             w52_low = float(hist["Low"].min())
 
-    market_value = price * shares if price else np.nan
+    market_value = price * shares if price is not None else np.nan
 
     ex_div_raw = safe(info, "exDividendDate")
     ex_div_str = unix_to_date(ex_div_raw) if ex_div_raw else "—"
